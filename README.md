@@ -71,6 +71,8 @@ Active marketing nurture and cold outbound sequences in HubSpot drift over time.
 
 ## Architecture & Node Breakdown
 
+![Workflow Overview](./assets/workflow-overview.png)
+
 The workflow is organized into five operational stages across 11 nodes (9 functional nodes and 2 sticky notes) in `workflow.json`:
 
 1. **Triggers & Entrypoints (`Schedule Daily Audit`, `Manual Audit Trigger`, `Webhook Audit Trigger`):**
