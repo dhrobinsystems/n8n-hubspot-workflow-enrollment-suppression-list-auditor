@@ -1,0 +1,344 @@
+{
+  "name": "n8n-hubspot-workflow-enrollment-suppression-list-auditor",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "hours",
+              "hoursInterval": 24
+            }
+          ]
+        }
+      },
+      "id": "wf-auditor-schedule-01",
+      "name": "Schedule Daily Audit",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        -1080,
+        -140
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "wf-auditor-manual-02",
+      "name": "Manual Audit Trigger",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        -1080,
+        60
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "hubspot-suppression-audit",
+        "authentication": "headerAuth",
+        "responseMode": "lastNode",
+        "options": {}
+      },
+      "id": "wf-auditor-webhook-03",
+      "name": "Webhook Audit Trigger",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        -1080,
+        260
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "name": "YOUR_WEBHOOK_HEADER_AUTH_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const raw = $input.first()?.json || {};\nconst cfg = raw.body && typeof raw.body === 'object' ? raw.body : raw;\n\nconst readEnv = (key) => {\n  try {\n    const v = $env[key];\n    return typeof v === 'string' && v.trim() ? v.trim() : undefined;\n  } catch (e) {\n    return undefined;\n  }\n};\n\nconst parseBool = (val, fallback) => {\n  if (typeof val === 'boolean') return val;\n  if (typeof val === 'string') {\n    const clean = val.trim().toLowerCase();\n    if (clean === 'true' || clean === '1' || clean === 'yes') return true;\n    if (clean === 'false' || clean === '0' || clean === 'no') return false;\n  }\n  return fallback;\n};\n\nconst parseKeywords = (val, defaults) => {\n  if (Array.isArray(val) && val.length > 0) {\n    return val.map((v) => String(v).trim().toLowerCase()).filter(Boolean);\n  }\n  if (typeof val === 'string' && val.trim().length > 0) {\n    return val.split(',').map((v) => v.trim().toLowerCase()).filter(Boolean);\n  }\n  return defaults.map((v) => String(v).toLowerCase());\n};\n\n// Safety defaults: SANDBOX_MODE and DRY_RUN are true unless explicitly set to false.\nconst sandboxMode = parseBool(cfg.sandboxMode ?? readEnv('SANDBOX_MODE'), true);\nconst dryRun = parseBool(cfg.dryRun ?? readEnv('DRY_RUN'), true);\nconst failOnNonCompliance = parseBool(cfg.failOnNonCompliance ?? readEnv('FAIL_ON_NON_COMPLIANCE'), false);\n\nconst hubspotBaseUrl = typeof cfg.hubspotBaseUrl === 'string' && cfg.hubspotBaseUrl.trim()\n  ? cfg.hubspotBaseUrl.trim().replace(/\\/+$/, '')\n  : 'https://api.hubapi.com';\n\nconst tokenRaw = cfg.hubspotAccessToken ?? readEnv('HUBSPOT_ACCESS_TOKEN');\nconst hubspotAccessToken = typeof tokenRaw === 'string' ? tokenRaw.trim() : '';\nconst hasValidToken = hubspotAccessToken.length > 0 && !hubspotAccessToken.startsWith('YOUR_');\n\n// Only https:// alert targets are accepted.\nconst alertRaw = cfg.alertWebhookUrl ?? readEnv('ALERT_WEBHOOK_URL');\nconst alertCandidate = typeof alertRaw === 'string' ? alertRaw.trim() : '';\nconst alertWebhookUrl = /^https:\\/\\/\\S+$/i.test(alertCandidate) && !alertCandidate.includes('YOUR_') ? alertCandidate : '';\n\nconst slackChannelName = typeof cfg.slackChannelName === 'string' && cfg.slackChannelName.trim()\n  ? cfg.slackChannelName.trim()\n  : 'YOUR_SLACK_CHANNEL_NAME';\n\nconst maxPages = Math.max(1, Math.min(50, Number(cfg.maxPages) || 10));\nconst pageSize = Math.max(10, Math.min(100, Number(cfg.pageSize) || 50));\nconst maxDetailFetches = Math.max(1, Math.min(1000, Number(cfg.maxDetailFetches) || 300));\nconst maxRetries = Math.max(1, Math.min(8, Number(cfg.maxRetries) || 4));\nconst retryBaseDelayMs = Math.max(250, Math.min(30000, Number(cfg.retryBaseDelayMs) || 1000));\n\nconst scopeKeywords = parseKeywords(cfg.workflowScopeKeywords, [\n  'nurture',\n  'lead-nurture',\n  'lead nurture',\n  'outbound',\n  'sequence',\n  'cadence',\n  'drip',\n  'prospect'\n]);\n\n// NOTE: 'test' is intentionally not a default exclusion (all sandbox fixtures are named zzz_TEST_*).\n// Keywords are matched as whole words, so 'ops' no longer excludes e.g. \"Workshops Nurture\".\nconst excludeKeywords = parseKeywords(cfg.workflowExcludeKeywords, [\n  'internal',\n  'ops',\n  'billing',\n  'invoice',\n  'onboarding-only',\n  'archive'\n]);\n\nconst suppressionRules = {\n  customers: parseKeywords(cfg.suppressionCustomersKeywords, ['customer', 'customers', 'active customer', 'closed won']),\n  competitors: parseKeywords(cfg.suppressionCompetitorsKeywords, ['competitor', 'competitors', 'rival']),\n  unsubscribed: parseKeywords(cfg.suppressionUnsubscribedKeywords, ['unsubscribed', 'opt out', 'opt-out', 'do not contact', 'dnc', 'suppressed']),\n  openDeals: parseKeywords(cfg.suppressionOpenDealsKeywords, ['open deal', 'open deals', 'active deal', 'in pipeline', 'opportunity'])\n};\n\nconst nowIso = new Date().toISOString();\n\nreturn [\n  {\n    json: {\n      auditRunId: `audit_${nowIso.replace(/[:.]/g, '-')}`,\n      triggeredAt: nowIso,\n      sandboxMode,\n      dryRun,\n      failOnNonCompliance,\n      useSyntheticFixtures: sandboxMode || !hasValidToken,\n      dataSourceMode: sandboxMode ? 'sandbox_synthetic' : (!hasValidToken ? 'missing_token_fallback' : 'hubspot_live_api'),\n      hubspotBaseUrl,\n      hubspotAccessToken: hasValidToken ? hubspotAccessToken : '',\n      alertWebhookUrl,\n      slackChannelName,\n      maxPages,\n      pageSize,\n      maxDetailFetches,\n      maxRetries,\n      retryBaseDelayMs,\n      scopeKeywords,\n      excludeKeywords,\n      suppressionRules\n    }\n  }\n];"
+      },
+      "id": "wf-auditor-config-04",
+      "name": "Normalize Config & Safety Gate",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -760,
+        60
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const cfg = $input.first()?.json || {};\nconst ctx = this;\n\nconst sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));\nconst norm = (t) => String(t || '').toLowerCase().replace(/_/g, ' ');\nconst escapeRe = (s) => s.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&');\nconst matchesWord = (text, keywords) => {\n  const hay = norm(text);\n  return keywords.some((kw) => {\n    if (!kw) return false;\n    return new RegExp(`(^|[^a-z0-9])${escapeRe(norm(kw))}([^a-z0-9]|$)`).test(hay);\n  });\n};\n\nasync function hsRequest({ method = 'GET', url, body }) {\n  let lastErr = null;\n  for (let attempt = 1; attempt <= cfg.maxRetries; attempt++) {\n    try {\n      const opts = {\n        method,\n        url,\n        headers: { Authorization: `Bearer ${cfg.hubspotAccessToken}`, Accept: 'application/json' },\n        json: true\n      };\n      if (body !== undefined) {\n        opts.body = body;\n        opts.headers['Content-Type'] = 'application/json';\n      }\n      return await ctx.helpers.httpRequest(opts);\n    } catch (err) {\n      lastErr = err;\n      const status = Number(err?.httpCode ?? err?.statusCode ?? err?.response?.status ?? err?.cause?.status);\n      // Retry on network errors, 429 and 5xx only; 401/403/404 will not improve on retry.\n      const retryable = !status || status === 429 || status >= 500;\n      if (!retryable || attempt === cfg.maxRetries) break;\n      await sleep(cfg.retryBaseDelayMs * Math.pow(2, attempt - 1) + Math.floor(Math.random() * 250));\n    }\n  }\n  throw lastErr || new Error(`Failed request to ${url}`);\n}\n\nconst errMsg = (err) => String(err?.message || err).slice(0, 240);\n\nconst syntheticWorkflows = [\n  {\n    id: 'zzz_TEST_WF_2001',\n    name: 'zzz_TEST_Lead_Nurture_Inbound_Main',\n    enabled: true,\n    suppressionListIds: [\n      'zzz_TEST_LIST_CUSTOMERS',\n      'zzz_TEST_LIST_COMPETITORS',\n      'zzz_TEST_LIST_UNSUBSCRIBED',\n      'zzz_TEST_LIST_OPEN_DEALS'\n    ],\n    enrollmentCriteriaSummary: 'Inbound lead capture; excludes Global Customers, Global Competitors, Global Unsubscribed, Global Open Deals'\n  },\n  {\n    id: 'zzz_TEST_WF_2002',\n    name: 'zzz_TEST_Outbound_Prospecting_Sequence',\n    enabled: true,\n    suppressionListIds: [\n      'zzz_TEST_LIST_CUSTOMERS',\n      'zzz_TEST_LIST_UNSUBSCRIBED'\n    ],\n    enrollmentCriteriaSummary: 'Outbound target accounts; excludes Global Customers and Global Unsubscribed'\n  },\n  {\n    id: 'zzz_TEST_WF_2003',\n    name: 'zzz_TEST_Lead_Nurture_Product_Tour',\n    enabled: true,\n    suppressionListIds: [],\n    enrollmentCriteriaSummary: 'Product tour request; no global suppression lists configured'\n  },\n  {\n    id: 'zzz_TEST_WF_2004',\n    name: 'zzz_TEST_Internal_Task_Assignment',\n    enabled: true,\n    suppressionListIds: [],\n    enrollmentCriteriaSummary: 'Internal sales rep task assignment'\n  },\n  {\n    id: 'zzz_TEST_WF_2005',\n    name: 'zzz_TEST_Outbound_Legacy_Paused',\n    enabled: false,\n    suppressionListIds: ['zzz_TEST_LIST_CUSTOMERS'],\n    enrollmentCriteriaSummary: 'Paused outbound sequence'\n  }\n];\n\nconst syntheticLists = [\n  { listId: 'zzz_TEST_LIST_CUSTOMERS', name: 'Global Suppression - Customers' },\n  { listId: 'zzz_TEST_LIST_COMPETITORS', name: 'Global Suppression - Competitors' },\n  { listId: 'zzz_TEST_LIST_UNSUBSCRIBED', name: 'Global Suppression - Unsubscribed' },\n  { listId: 'zzz_TEST_LIST_OPEN_DEALS', name: 'Global Suppression - Open Deals' }\n];\n\n// Never forward the access token to downstream nodes (it would be stored in execution data).\nconst { hubspotAccessToken: _omitToken, ...safeCfg } = cfg;\n\nif (cfg.useSyntheticFixtures) {\n  return [\n    {\n      json: {\n        ...safeCfg,\n        workflows: syntheticWorkflows,\n        lists: syntheticLists,\n        fetchErrors: cfg.sandboxMode ? [] : ['No valid hubspotAccessToken supplied; ran synthetic fixtures']\n      }\n    }\n  ];\n}\n\nconst fetchErrors = [];\n\n// 1) Workflow summaries (the list endpoint returns only id/name/isEnabled/objectTypeId etc.)\nconst flowSummaries = [];\nlet after = null;\nfor (let p = 0; p < cfg.maxPages; p++) {\n  const url = new URL(`${cfg.hubspotBaseUrl}/automation/v4/flows`);\n  url.searchParams.set('limit', String(cfg.pageSize));\n  if (after) url.searchParams.set('after', String(after));\n  try {\n    const data = await hsRequest({ url: url.toString() });\n    const batch = Array.isArray(data?.results) ? data.results : (Array.isArray(data?.workflows) ? data.workflows : []);\n    flowSummaries.push(...batch);\n    const nextAfter = data?.paging?.next?.after;\n    if (!nextAfter || batch.length === 0) break;\n    after = nextAfter;\n    if (p === cfg.maxPages - 1) fetchErrors.push(`Workflow list truncated at maxPages=${cfg.maxPages}; raise maxPages`);\n  } catch (err) {\n    fetchErrors.push(`Workflows page ${p + 1} error: ${errMsg(err)}`);\n    break;\n  }\n}\n\n// 2) Lists (POST search; GET /crm/v3/lists requires explicit listIds)\nconst lists = [];\nlet offset = 0;\nfor (let p = 0; p < cfg.maxPages; p++) {\n  try {\n    const data = await hsRequest({\n      method: 'POST',\n      url: `${cfg.hubspotBaseUrl}/crm/v3/lists/search`,\n      body: { query: '', count: 500, offset }\n    });\n    const batch = Array.isArray(data?.lists) ? data.lists : [];\n    lists.push(...batch);\n    const nextOffset = data?.offset;\n    if (!data?.hasMore || batch.length === 0 || nextOffset === undefined || nextOffset === null) break;\n    offset = nextOffset;\n    if (p === cfg.maxPages - 1) fetchErrors.push(`List search truncated at maxPages=${cfg.maxPages}; raise maxPages`);\n  } catch (err) {\n    fetchErrors.push(`Lists page ${p + 1} error: ${errMsg(err)}`);\n    break;\n  }\n}\n\n// 3) Flow details: suppressionListIds / enrollment criteria only exist on GET /flows/{id}\nconst isEnabled = (wf) => {\n  if (typeof wf?.isEnabled === 'boolean') return wf.isEnabled;\n  if (typeof wf?.enabled === 'boolean') return wf.enabled;\n  if (typeof wf?.status === 'string') return wf.status.toUpperCase() === 'ACTIVE';\n  return true;\n};\nconst isContactFlow = (wf) => !wf?.objectTypeId || String(wf.objectTypeId) === '0-1';\n\nconst candidates = flowSummaries.filter(\n  (wf) => wf?.id && isEnabled(wf) && isContactFlow(wf) && !matchesWord(wf?.name, cfg.excludeKeywords || [])\n);\nif (candidates.length > cfg.maxDetailFetches) {\n  fetchErrors.push(`Detail fetch capped at ${cfg.maxDetailFetches} of ${candidates.length} candidate workflows; raise maxDetailFetches`);\n}\n\nconst details = new Map();\nlet detailErrors = 0;\nfor (const wf of candidates.slice(0, cfg.maxDetailFetches)) {\n  try {\n    const d = await hsRequest({ url: `${cfg.hubspotBaseUrl}/automation/v4/flows/${encodeURIComponent(String(wf.id))}` });\n    details.set(String(wf.id), d);\n  } catch (err) {\n    detailErrors++;\n    if (detailErrors <= 5) fetchErrors.push(`Flow ${wf.id} detail error: ${errMsg(err)}`);\n  }\n}\nif (detailErrors > 5) fetchErrors.push(`${detailErrors - 5} additional flow detail errors not shown`);\n\nconst workflows = flowSummaries.map((wf) => {\n  const d = details.get(String(wf?.id));\n  return d ? { ...wf, ...d } : wf;\n});\n\nreturn [\n  {\n    json: {\n      ...safeCfg,\n      workflows,\n      lists,\n      fetchErrors\n    }\n  }\n];"
+      },
+      "id": "wf-auditor-fetch-05",
+      "name": "Fetch HubSpot Workflows & Lists",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -440,
+        60
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const payload = $input.first()?.json || {};\nconst workflows = Array.isArray(payload.workflows) ? payload.workflows : [];\nconst lists = Array.isArray(payload.lists) ? payload.lists : [];\nconst fetchErrors = Array.isArray(payload.fetchErrors) ? payload.fetchErrors : [];\nconst scopeKeywords = Array.isArray(payload.scopeKeywords) ? payload.scopeKeywords : [];\nconst excludeKeywords = Array.isArray(payload.excludeKeywords) ? payload.excludeKeywords : [];\nconst suppressionRules = payload.suppressionRules || {\n  customers: ['customer'],\n  competitors: ['competitor'],\n  unsubscribed: ['unsubscribed'],\n  openDeals: ['open deal']\n};\n\nconst norm = (t) => String(t || '').toLowerCase().replace(/_/g, ' ');\nconst escapeRe = (s) => s.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&');\nconst matchesAny = (text, keywords) => {\n  const hay = String(text || '').toLowerCase();\n  return keywords.some((kw) => kw && hay.includes(String(kw).toLowerCase()));\n};\n// Whole-word match: 'ops' must not exclude \"Workshops\", 'test' must not match \"Latest\".\nconst matchesWord = (text, keywords) => {\n  const hay = norm(text);\n  return keywords.some((kw) => {\n    if (!kw) return false;\n    return new RegExp(`(^|[^a-z0-9])${escapeRe(norm(kw))}([^a-z0-9]|$)`).test(hay);\n  });\n};\n\nconst listCatalog = new Map();\nconst portalCategoryLists = {\n  customers: [],\n  competitors: [],\n  unsubscribed: [],\n  openDeals: []\n};\n\nfor (const item of lists) {\n  const id = String(item?.listId ?? item?.id ?? '').trim();\n  const name = String(item?.name ?? '').trim();\n  const categories = [];\n  for (const [cat, kws] of Object.entries(suppressionRules)) {\n    if (matchesAny(name, kws)) {\n      categories.push(cat);\n      if (portalCategoryLists[cat]) {\n        portalCategoryLists[cat].push({ id, name });\n      }\n    }\n  }\n  if (id) {\n    listCatalog.set(id, { id, name, categories });\n  }\n}\n\nconst isFlowActive = (wf) => {\n  if (typeof wf?.enabled === 'boolean') return wf.enabled;\n  if (typeof wf?.isEnabled === 'boolean') return wf.isEnabled;\n  if (typeof wf?.active === 'boolean') return wf.active;\n  if (typeof wf?.status === 'string') return wf.status.toUpperCase() === 'ACTIVE';\n  return true;\n};\n\nconst isContactFlow = (wf) => !wf?.objectTypeId || String(wf.objectTypeId) === '0-1';\n\n// Scope detection can use broad text (name, description, criteria, actions).\nconst collectScopeText = (wf) => [\n  wf?.name,\n  wf?.description,\n  wf?.enrollmentCriteriaSummary,\n  JSON.stringify(wf?.enrollmentCriteria || {}),\n  JSON.stringify(wf?.suppressionCriteria || {}),\n  JSON.stringify(wf?.actions || {})\n].filter(Boolean).join(' ').toLowerCase();\n\n// Coverage must come from explicit suppression data only. Using the workflow name or\n// enrollment/action JSON would let \"Customer Onboarding Nurture\" or a list used as an\n// *inclusion* filter count as suppression coverage.\nconst collectCoverageText = (wf) => [\n  wf?.enrollmentCriteriaSummary,\n  JSON.stringify(wf?.suppressionCriteria || {})\n].filter(Boolean).join(' ').toLowerCase();\n\nconst collectReferencedListIds = (wf) => {\n  const ids = new Set();\n  for (const arr of [wf?.suppressionListIds, wf?.excludedListIds, wf?.suppressions]) {\n    if (Array.isArray(arr)) {\n      for (const v of arr) {\n        const val = v && typeof v === 'object' ? (v.listId ?? v.id) : v;\n        if (val !== undefined && val !== null && String(val).trim()) ids.add(String(val).trim());\n      }\n    }\n  }\n  const serialized = JSON.stringify(wf?.suppressionCriteria || {});\n  const found = serialized.match(/(?:listId|list_id|suppressionListId)[\"']?\\s*[:=]\\s*[\"']?([A-Za-z0-9_\\-]+)[\"']?/gi) || [];\n  for (const entry of found) {\n    const idVal = entry.split(/[:=]/).slice(1).join(':').replace(/[\"']/g, '').trim();\n    if (idVal) ids.add(idVal);\n  }\n  return Array.from(ids);\n};\n\nconst audited = [];\nconst skipped = [];\n\nfor (const wf of workflows) {\n  const workflowId = String(wf?.id ?? wf?.flowId ?? 'UNKNOWN_WF_ID').trim();\n  const workflowName = String(wf?.name ?? 'Unnamed Workflow').trim();\n  const active = isFlowActive(wf);\n  const contactFlow = isContactFlow(wf);\n  const scopeText = collectScopeText(wf);\n\n  const inScope = matchesAny(workflowName.toLowerCase(), scopeKeywords) || matchesAny(scopeText, scopeKeywords);\n  const excluded = matchesWord(workflowName, excludeKeywords);\n\n  if (!active || !contactFlow || !inScope || excluded) {\n    skipped.push({\n      workflowId,\n      workflowName,\n      active,\n      reason: !active\n        ? 'inactive_or_paused'\n        : (!contactFlow ? 'non_contact_workflow' : (excluded ? 'excluded_by_keyword' : 'outside_nurture_outbound_scope'))\n    });\n    continue;\n  }\n\n  const coverageText = collectCoverageText(wf);\n  const refIds = collectReferencedListIds(wf);\n  const resolvedRefs = refIds.map((id) => {\n    if (listCatalog.has(id)) return listCatalog.get(id);\n    const matchedDirect = [];\n    for (const [cat, kws] of Object.entries(suppressionRules)) {\n      if (matchesAny(id, kws)) matchedDirect.push(cat);\n    }\n    return { id, name: `Unresolved (${id})`, categories: matchedDirect };\n  });\n\n  const categoryCoverage = {};\n  const missingSuppressions = [];\n  const matchedLists = {};\n\n  for (const [cat, kws] of Object.entries(suppressionRules)) {\n    const matching = resolvedRefs.filter((r) => Array.isArray(r.categories) && r.categories.includes(cat));\n    const covered = matching.length > 0 || matchesAny(coverageText, kws);\n    categoryCoverage[cat] = covered;\n    matchedLists[cat] = matching.map((m) => m.name);\n    if (!covered) missingSuppressions.push(cat);\n  }\n\n  const compliant = missingSuppressions.length === 0;\n  const severity = compliant\n    ? 'PASS'\n    : ((missingSuppressions.includes('unsubscribed') || missingSuppressions.includes('customers')) ? 'CRITICAL' : 'WARNING');\n\n  audited.push({\n    workflowId,\n    workflowName,\n    compliant,\n    severity,\n    missingSuppressions,\n    categoryCoverage,\n    matchedLists,\n    referencedListCount: refIds.length\n  });\n}\n\nconst nonCompliantWorkflows = audited.filter((item) => !item.compliant);\nconst compliantWorkflows = audited.filter((item) => item.compliant);\nconst missingPortalSuppressionLists = Object.entries(portalCategoryLists)\n  .filter(([, entries]) => entries.length === 0)\n  .map(([cat]) => cat);\n\n// An audit is only trustworthy if every fetch succeeded (otherwise missing data looks like missing suppression).\nconst auditComplete = fetchErrors.length === 0;\nconst overallCompliant = nonCompliantWorkflows.length === 0;\nconst status = !auditComplete ? 'INCOMPLETE' : (overallCompliant ? 'COMPLIANT' : 'NON-COMPLIANT');\n\nconst summary = {\n  auditRunId: payload.auditRunId,\n  auditedAt: new Date().toISOString(),\n  sandboxMode: Boolean(payload.sandboxMode),\n  dryRun: Boolean(payload.dryRun),\n  dataSourceMode: payload.dataSourceMode || 'unknown',\n  status,\n  totalWorkflowsScanned: workflows.length,\n  inScopeActiveWorkflowsAudited: audited.length,\n  compliantCount: compliantWorkflows.length,\n  nonCompliantCount: nonCompliantWorkflows.length,\n  skippedCount: skipped.length,\n  overallCompliant,\n  auditComplete,\n  missingPortalSuppressionLists,\n  fetchErrorsCount: fetchErrors.length\n};\n\nconst reportLines = [\n  `# HubSpot Suppression Audit (${summary.auditRunId})`,\n  `- **Status:** ${status}`,\n  `- **Source:** ${summary.dataSourceMode} (sandbox=${summary.sandboxMode}, dryRun=${summary.dryRun})`,\n  `- **Audited Active Nurture/Outbound:** ${summary.inScopeActiveWorkflowsAudited} | Compliant: ${summary.compliantCount} | Non-Compliant: ${summary.nonCompliantCount}`\n];\n\nif (!auditComplete) {\n  reportLines.push(`- **Warning:** ${fetchErrors.length} fetch error(s); results below may be unreliable.`);\n}\nif (missingPortalSuppressionLists.length > 0) {\n  reportLines.push(`- **No portal list found for:** ${missingPortalSuppressionLists.join(', ')}`);\n}\nreportLines.push('');\n\nfor (const item of nonCompliantWorkflows) {\n  reportLines.push(`- **[${item.severity}] ${item.workflowName}** (\\`${item.workflowId}\\`) — Missing: ${item.missingSuppressions.join(', ')}`);\n}\n\nreturn [\n  {\n    json: {\n      summary,\n      nonCompliantWorkflows,\n      compliantWorkflows,\n      skippedWorkflows: skipped,\n      portalCategoryLists,\n      fetchErrors,\n      markdownReport: reportLines.join('\\n'),\n      alertWebhookUrl: payload.alertWebhookUrl || '',\n      slackChannelName: payload.slackChannelName || 'YOUR_SLACK_CHANNEL_NAME',\n      failOnNonCompliance: Boolean(payload.failOnNonCompliance)\n    }\n  }\n];"
+      },
+      "id": "wf-auditor-evaluate-06",
+      "name": "Audit Suppression Compliance",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -120,
+        60
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "gate-dry-run",
+              "leftValue": "={{ $json.summary.dryRun }}",
+              "rightValue": false,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            },
+            {
+              "id": "gate-sandbox",
+              "leftValue": "={{ $json.summary.sandboxMode }}",
+              "rightValue": false,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            },
+            {
+              "id": "gate-complete",
+              "leftValue": "={{ $json.summary.auditComplete }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            },
+            {
+              "id": "gate-gaps",
+              "leftValue": "={{ $json.summary.nonCompliantCount }}",
+              "rightValue": 0,
+              "operator": {
+                "type": "number",
+                "operation": "gt"
+              }
+            },
+            {
+              "id": "gate-webhook",
+              "leftValue": "={{ $json.alertWebhookUrl }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "wf-auditor-gate-07",
+      "name": "Live Alert Dispatch Gate",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        200,
+        60
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.alertWebhookUrl }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ text: $json.markdownReport, channel: $json.slackChannelName, summary: $json.summary, nonCompliantWorkflows: $json.nonCompliantWorkflows, markdownReport: $json.markdownReport }) }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "wf-auditor-alert-08",
+      "name": "Dispatch Compliance Alert",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        520,
+        -40
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1500,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const audit = $('Audit Suppression Compliance').first()?.json || {};\nconst summary = audit.summary || {};\n\n// $input differs per branch (HTTP response vs. audit item), so read the alert node directly.\nconst alertNode = $('Dispatch Compliance Alert');\nconst alertRan = alertNode.isExecuted;\nconst alertResult = alertRan ? (alertNode.first()?.json || null) : null;\nconst alertFailed = Boolean(alertResult && alertResult.error);\nconst dispatchedLiveAlert = alertRan && !alertFailed;\n\nlet dispatchMode;\nif (alertRan) dispatchMode = alertFailed ? 'LIVE_ALERT_FAILED' : 'LIVE_ALERT_SENT';\nelse if (summary.sandboxMode) dispatchMode = 'SANDBOX_SUPPRESSED';\nelse if (summary.dryRun) dispatchMode = 'DRY_RUN_SUPPRESSED';\nelse if (!summary.auditComplete) dispatchMode = 'AUDIT_INCOMPLETE_ALERT_SKIPPED';\nelse if (!summary.nonCompliantCount) dispatchMode = 'NO_ALERT_NEEDED';\nelse dispatchMode = 'NO_ALERT_WEBHOOK_CONFIGURED';\n\nconst output = {\n  dispatchedLiveAlert,\n  dispatchMode,\n  summary,\n  nonCompliantWorkflows: audit.nonCompliantWorkflows,\n  compliantWorkflows: audit.compliantWorkflows,\n  skippedWorkflows: audit.skippedWorkflows,\n  portalCategoryLists: audit.portalCategoryLists,\n  fetchErrors: audit.fetchErrors,\n  markdownReport: audit.markdownReport\n};\n\n// failOnNonCompliance fails closed: gaps OR an incomplete audit both fail the run.\nif (audit.failOnNonCompliance && (!summary.overallCompliant || !summary.auditComplete)) {\n  throw new Error(\n    `Suppression audit ${summary.auditRunId} ${summary.status}: ${summary.nonCompliantCount} non-compliant workflow(s), auditComplete=${summary.auditComplete}`\n  );\n}\n\nreturn [{ json: output }];"
+      },
+      "id": "wf-auditor-finalize-09",
+      "name": "Finalize Audit Output",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        520,
+        160
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## Triggers & Safety Defaults\nRuns via 24h schedule, manual click, or `POST /webhook/hubspot-suppression-audit` (header auth required).\nDefaults to `sandboxMode=true` and `dryRun=true` until explicitly set to `false` (body or `SANDBOX_MODE` / `DRY_RUN` env).",
+        "height": 190,
+        "width": 330,
+        "color": 4
+      },
+      "id": "wf-auditor-sticky-01",
+      "name": "Sticky: Triggers & Safety",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -1140,
+        -360
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## Extraction, Audit & Alert Gate\n1. Lists flows, searches lists, and fetches flow details with backoff (or uses synthetic fixtures in sandbox mode).\n2. Audits active contact nurture/outbound flows for `customers`, `competitors`, `unsubscribed`, and `openDeals`.\n3. Alerts only when `dryRun=false`, `sandboxMode=false`, the audit is complete, and gaps exist.",
+        "height": 210,
+        "width": 370,
+        "color": 5
+      },
+      "id": "wf-auditor-sticky-02",
+      "name": "Sticky: Audit Pipeline",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -480,
+        -200
+      ]
+    }
+  ],
+  "connections": {
+    "Schedule Daily Audit": {
+      "main": [
+        [
+          {
+            "node": "Normalize Config & Safety Gate",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manual Audit Trigger": {
+      "main": [
+        [
+          {
+            "node": "Normalize Config & Safety Gate",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Webhook Audit Trigger": {
+      "main": [
+        [
+          {
+            "node": "Normalize Config & Safety Gate",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize Config & Safety Gate": {
+      "main": [
+        [
+          {
+            "node": "Fetch HubSpot Workflows & Lists",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch HubSpot Workflows & Lists": {
+      "main": [
+        [
+          {
+            "node": "Audit Suppression Compliance",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Audit Suppression Compliance": {
+      "main": [
+        [
+          {
+            "node": "Live Alert Dispatch Gate",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Live Alert Dispatch Gate": {
+      "main": [
+        [
+          {
+            "node": "Dispatch Compliance Alert",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Finalize Audit Output",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Dispatch Compliance Alert": {
+      "main": [
+        [
+          {
+            "node": "Finalize Audit Output",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "meta": {
+    "instanceId": "YOUR_N8N_INSTANCE_ID"
+  }
+}
